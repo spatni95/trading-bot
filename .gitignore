@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual Env
+venv/
+.env
+
+# IDE
+.idea/
+.vscode/
+
+# Mac
+.DS_Store
+
+# Logs
+*.log
+
+# Database
+*.sqlite3
+
+# Node
+node_modules/
+
+# Build
+dist/
+build/
+
+# React Native
+.expo/
+
+# Coverage
+coverage/
+htmlcov/
+
+# Docker
+*.env
+
+# Pytest
+.pytest_cache/4
