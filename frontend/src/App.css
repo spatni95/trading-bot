@@ -6,9 +6,141 @@
 
 .hero-panel,
 .backtest-layout,
-.guide-panel {
+.guide-panel,
+.goal-banner {
   background: var(--surface);
   border: 1px solid var(--border);
+}
+
+.goal-banner {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  justify-content: space-between;
+  margin-top: 18px;
+  padding: 20px 24px;
+  text-align: left;
+}
+
+.goal-banner strong {
+  color: var(--heading);
+  display: block;
+  font-size: 18px;
+}
+
+.goal-banner p {
+  color: var(--text);
+  margin: 6px 0 0;
+  max-width: 720px;
+}
+
+.goal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.profit-target-row {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.profit-target-row button.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #ffffff;
+}
+
+.field-hint {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 8px 0 0;
+}
+
+.action-row {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+button.secondary {
+  background: #ffffff;
+  border-color: var(--border-strong);
+  color: var(--heading);
+}
+
+button.secondary:hover {
+  background: var(--surface-alt);
+}
+
+button.link-button {
+  background: transparent;
+  border: 0;
+  color: var(--accent);
+  min-height: auto;
+  padding: 12px 0;
+  text-align: left;
+  text-decoration: underline;
+}
+
+button.link-button:hover {
+  background: transparent;
+  color: #155e75;
+}
+
+.advanced-block {
+  border-top: 1px solid var(--border);
+  margin-top: 8px;
+}
+
+.best-line {
+  color: var(--heading);
+  font-weight: 700;
+  margin: 0 0 12px;
+}
+
+.empty-state.warn {
+  border-color: #f59e0b;
+  margin-top: 14px;
+}
+
+.guide-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
+
+.guide-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  padding: 16px;
+}
+
+.guide-card h3 {
+  color: var(--heading);
+  font-size: 15px;
+  margin: 0 0 8px;
+}
+
+.guide-card p {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0 0 8px;
+}
+
+.guide-value {
+  color: var(--heading);
+  font-weight: 700;
+}
+
+.guide-example {
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .hero-panel {
@@ -292,21 +424,14 @@ th {
 }
 
 .guide-panel {
-  display: grid;
-  gap: 24px;
-  grid-template-columns: 300px minmax(0, 1fr);
+  display: block;
   margin-top: 18px;
   padding: 28px;
   text-align: left;
 }
 
-.guide-panel ol {
-  color: var(--heading);
-  display: grid;
-  gap: 10px;
-  font-weight: 700;
-  margin: 0;
-  padding-left: 22px;
+.guide-panel h2 {
+  margin-bottom: 18px;
 }
 
 @media (max-width: 1100px) {

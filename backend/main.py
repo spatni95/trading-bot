@@ -5,6 +5,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from backend.app.backtesting.orb_backtester import ORBBacktestConfig, run_orb_backtest
+from backend.app.backtesting.presets import (
+    BEGINNER_OPTIONS_PRESET,
+    MOMENTUM_SCALP_PRESET,
+    PARAMETER_GUIDE,
+)
 from backend.app.broker.alpaca_client import (
     BrokerConfigurationError,
     get_paper_account,
@@ -117,7 +122,7 @@ class BacktestRequest(BaseModel):
     start_date: date = Field(default_factory=lambda: date.today() - timedelta(days=30))
     end_date: date = Field(default_factory=date.today)
     capital: float = Field(default=500, gt=0)
-    target_capital: float = Field(default=1500, gt=0)
+    target_capital: float = Field(default=700, gt=0)
     risk_percent: float = Field(default=1, ge=0.1, le=100)
     opening_minutes: int = Field(default=5, ge=1, le=30)
     session_minutes: int = Field(default=60, ge=10, le=120)
@@ -125,14 +130,16 @@ class BacktestRequest(BaseModel):
     max_leverage: float = Field(default=4, ge=1, le=4)
     strategy: str = Field(default="combo_confluence")
     min_win_rate: float = Field(default=0, ge=0, le=100)
-    instrument: str = Field(default="stock", pattern="^(stock|options)$")
+    instrument: str = Field(default="options", pattern="^(stock|options)$")
     option_structure: str = Field(default="debit_spread", pattern="^(debit_spread|long_option)$")
     target_delta: float = Field(default=0.4, ge=0.2, le=0.6)
     spread_width: float = Field(default=2.0, ge=0.5, le=10)
     option_dte: int = Field(default=0, ge=0, le=5)
     premium_slippage_pct: float = Field(default=0.05, ge=0, le=0.25)
     theta_decay_per_minute: float = Field(default=0.002, ge=0, le=0.02)
-    max_contracts: int = Field(default=2, ge=1, le=10)
+    max_contracts: int = Field(default=1, ge=1, le=10)
+    profit_target_percent: float = Field(default=15, ge=5, le=50)
+    premium_stop_percent: float = Field(default=30, ge=10, le=100)
 
 
 class OptionsSignalRequest(BaseModel):
@@ -173,6 +180,127 @@ async def root():
 @app.get("/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/backtest/presets")
+async def backtest_presets():
+    return {
+        "recommended": BEGINNER_OPTIONS_PRESET,
+        "momentum_scalp": MOMENTUM_SCALP_PRESET,
+        "parameter_guide": PARAMETER_GUIDE,
+        "monthly_goal_example": {
+            "start": 500,
+            "target": 700,
+            "required_return_percent": 40,
+            "note": "Backtests show what happened historically; they do not promise future results.",
+        },
+    }
+
+
+@app.post("/backtest/compare")
+async def compare_strategies(payload: BacktestRequest):
+    if payload.end_date < payload.start_date:
+        raise HTTPException(status_code=400, detail="end_date must be after start_date.")
+
+    strategies = [
+        "combo_confluence",
+        "orb_vwap_trend",
+        "vwap_pullback",
+        "orb_breakout",
+        "range_reversal",
+    ]
+    results = []
+
+    try:
+        for strategy in strategies:
+            result = run_orb_backtest(
+                _backtest_config_from_request(payload, strategy=strategy)
+            )
+            results.append(_comparison_row(strategy, result))
+
+        for target in (10, 15, 20):
+            result = run_orb_backtest(
+                _backtest_config_from_request(
+                    payload,
+                    strategy="momentum_scalp",
+                    profit_target_percent=target,
+                )
+            )
+            results.append(
+                _comparison_row(
+                    f"momentum_scalp_{target}pct",
+                    result,
+                    label=f"Momentum scalp @ {target}% premium exit",
+                )
+            )
+
+        ranked = sorted(results, key=lambda row: row["ending_capital"], reverse=True)
+        return {
+            "symbol": payload.symbol.upper(),
+            "instrument": payload.instrument,
+            "start_date": payload.start_date.isoformat(),
+            "end_date": payload.end_date.isoformat(),
+            "starting_capital": payload.capital,
+            "target_capital": payload.target_capital,
+            "results": ranked,
+            "best": ranked[0] if ranked else None,
+            "summary": "Compared ORB strategies plus momentum scalp at 10%, 15%, and 20% premium exits.",
+        }
+    except BrokerConfigurationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Compare backtest failed: {exc}") from exc
+
+
+def _backtest_config_from_request(
+    payload: BacktestRequest,
+    *,
+    strategy: str | None = None,
+    profit_target_percent: float | None = None,
+) -> ORBBacktestConfig:
+    return ORBBacktestConfig(
+        symbol=payload.symbol,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        capital=payload.capital,
+        target_capital=payload.target_capital,
+        risk_percent=payload.risk_percent,
+        opening_minutes=payload.opening_minutes,
+        session_minutes=payload.session_minutes,
+        reward_multiple=payload.reward_multiple,
+        max_leverage=payload.max_leverage,
+        strategy=strategy or payload.strategy,
+        min_win_rate=payload.min_win_rate,
+        instrument=payload.instrument,
+        option_structure=payload.option_structure,
+        target_delta=payload.target_delta,
+        spread_width=payload.spread_width,
+        option_dte=payload.option_dte,
+        premium_slippage_pct=payload.premium_slippage_pct,
+        theta_decay_per_minute=payload.theta_decay_per_minute,
+        max_contracts=payload.max_contracts,
+        profit_target_percent=profit_target_percent or payload.profit_target_percent,
+        premium_stop_percent=payload.premium_stop_percent,
+    )
+
+
+def _comparison_row(
+    strategy_key: str,
+    result: dict,
+    label: str | None = None,
+) -> dict:
+    return {
+        "strategy_key": strategy_key,
+        "strategy": label or result.get("strategy"),
+        "ending_capital": result.get("ending_capital"),
+        "pnl": result.get("pnl"),
+        "return_percent": result.get("return_percent"),
+        "target_reached": result.get("target_reached"),
+        "trade_count": result.get("trade_count"),
+        "win_rate": result.get("win_rate"),
+        "max_drawdown_percent": result.get("max_drawdown_percent"),
+        "profit_target_percent": result.get("profit_target_percent"),
+    }
 
 
 @app.get("/bot/rules")
@@ -368,30 +496,7 @@ async def backtest_orb(payload: BacktestRequest):
         raise HTTPException(status_code=400, detail="end_date must be after start_date.")
 
     try:
-        return run_orb_backtest(
-            ORBBacktestConfig(
-                symbol=payload.symbol,
-                start_date=payload.start_date,
-                end_date=payload.end_date,
-                capital=payload.capital,
-                target_capital=payload.target_capital,
-                risk_percent=payload.risk_percent,
-                opening_minutes=payload.opening_minutes,
-                session_minutes=payload.session_minutes,
-                reward_multiple=payload.reward_multiple,
-                max_leverage=payload.max_leverage,
-                strategy=payload.strategy,
-                min_win_rate=payload.min_win_rate,
-                instrument=payload.instrument,
-                option_structure=payload.option_structure,
-                target_delta=payload.target_delta,
-                spread_width=payload.spread_width,
-                option_dte=payload.option_dte,
-                premium_slippage_pct=payload.premium_slippage_pct,
-                theta_decay_per_minute=payload.theta_decay_per_minute,
-                max_contracts=payload.max_contracts,
-            )
-        )
+        return run_orb_backtest(_backtest_config_from_request(payload))
     except BrokerConfigurationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

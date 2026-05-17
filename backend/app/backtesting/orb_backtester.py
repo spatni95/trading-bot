@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
@@ -18,6 +19,7 @@ STRATEGY_NAMES = {
     "orb_vwap_trend": "ORB + VWAP Trend Filter",
     "vwap_pullback": "VWAP Pullback",
     "range_reversal": "Opening Range Reversal",
+    "momentum_scalp": "Momentum Scalp (premium % target)",
 }
 
 
@@ -43,6 +45,8 @@ class ORBBacktestConfig:
     premium_slippage_pct: float = 0.05
     theta_decay_per_minute: float = 0.002
     max_contracts: int = 2
+    profit_target_percent: float = 15
+    premium_stop_percent: float = 30
 
 
 def run_orb_backtest(config: ORBBacktestConfig) -> dict:
@@ -173,6 +177,7 @@ def _run_single_strategy(config: ORBBacktestConfig, bars: list[dict]) -> dict:
         "target_delta": config.target_delta,
         "spread_width": config.spread_width,
         "option_dte": config.option_dte,
+        "profit_target_percent": config.profit_target_percent,
         "trades": trades,
         "summary": (
             "Backtest uses actual one-minute historical SPY bars with options premium simulation."
@@ -215,6 +220,7 @@ def _fetch_minute_bars(config: ORBBacktestConfig) -> list[dict]:
         timeframe=TimeFrame.Minute,
         start=start,
         end=end,
+        feed=DataFeed.IEX,
     )
     response = get_historical_data_client().get_stock_bars(request)
     data_frame = response.df
@@ -315,6 +321,10 @@ def _simulate_session(
     if config.strategy == "range_reversal":
         return _simulate_range_reversal(
             session_date, trade_window, opening_high, opening_low, opening_mid, equity, config
+        )
+    if config.strategy == "momentum_scalp":
+        return _simulate_momentum_scalp(
+            session_date, trade_window, opening_high, opening_low, equity, config
         )
 
     return None
@@ -615,7 +625,186 @@ def _simulate_short(
     return _trade_result(session_date, "SELL", setup, qty, entry_price, stop_price, target_price, exit_price, exit_reason, pnl)
 
 
-def _options_contracts(equity: float, entry_price: float, config: ORBBacktestConfig) -> int:
+def _simulate_momentum_scalp(
+    session_date: date,
+    trade_window: list[dict],
+    opening_high: float,
+    opening_low: float,
+    equity: float,
+    config: ORBBacktestConfig,
+) -> dict | None:
+    if len(trade_window) < 3:
+        return None
+
+    for index in range(2, len(trade_window)):
+        bar = trade_window[index]
+        prior = trade_window[index - 1]
+        prior2 = trade_window[index - 2]
+        momentum_up = (
+            bar["close"] > bar["open"]
+            and bar["close"] > prior["close"] > prior2["close"]
+            and bar["close"] > bar["vwap"]
+        )
+        momentum_down = (
+            bar["close"] < bar["open"]
+            and bar["close"] < prior["close"] < prior2["close"]
+            and bar["close"] < bar["vwap"]
+        )
+
+        if momentum_up:
+            stop_price = max(opening_low, bar["vwap"] - 0.12)
+            return _simulate_momentum_options_exit(
+                session_date,
+                trade_window[index:],
+                bar["close"],
+                stop_price,
+                equity,
+                config,
+                bullish=True,
+                setup="momentum_scalp_long",
+            )
+
+        if momentum_down:
+            stop_price = min(opening_high, bar["vwap"] + 0.12)
+            return _simulate_momentum_options_exit(
+                session_date,
+                trade_window[index:],
+                bar["close"],
+                stop_price,
+                equity,
+                config,
+                bullish=False,
+                setup="momentum_scalp_short",
+            )
+
+    return None
+
+
+def _simulate_momentum_options_exit(
+    session_date: date,
+    remaining_bars: list[dict],
+    entry_price: float,
+    stop_price: float,
+    equity: float,
+    config: ORBBacktestConfig,
+    *,
+    bullish: bool,
+    setup: str,
+) -> dict | None:
+    active_config = (
+        config if config.instrument == "options" else replace(config, instrument="options")
+    )
+
+    resolved = _resolve_options_position(equity, entry_price, active_config)
+    if not resolved or not remaining_bars:
+        return None
+
+    contracts, debit = resolved
+    premium_cost = debit * 100 * contracts
+    profit_goal = premium_cost * (active_config.profit_target_percent / 100)
+    stop_floor = -premium_cost * (active_config.premium_stop_percent / 100)
+
+    exit_price = remaining_bars[-1]["close"]
+    exit_reason = "session_close"
+    exit_pnl = 0.0
+    minutes_held = len(remaining_bars)
+
+    for index, bar in enumerate(remaining_bars):
+        check_price = bar["high"] if bullish else bar["low"]
+        stop_check = bar["low"] if bullish else bar["high"]
+        minutes_held = index + 1
+
+        pnl_at_check = _options_pnl(
+            bullish=bullish,
+            entry_underlying=entry_price,
+            exit_underlying=check_price,
+            contracts=contracts,
+            config=active_config,
+            minutes_held=minutes_held,
+            debit_override=debit,
+        )
+        if pnl_at_check >= profit_goal:
+            exit_price = check_price
+            exit_reason = f"profit_{int(active_config.profit_target_percent)}pct"
+            exit_pnl = pnl_at_check
+            break
+
+        pnl_at_stop = _options_pnl(
+            bullish=bullish,
+            entry_underlying=entry_price,
+            exit_underlying=stop_check,
+            contracts=contracts,
+            config=active_config,
+            minutes_held=minutes_held,
+            debit_override=debit,
+        )
+        if pnl_at_stop <= stop_floor:
+            exit_price = stop_check
+            exit_reason = "premium_stop"
+            exit_pnl = pnl_at_stop
+            break
+
+        if bullish and bar["low"] <= stop_price:
+            exit_price = stop_price
+            exit_reason = "underlying_stop"
+            exit_pnl = _options_pnl(
+                bullish=True,
+                entry_underlying=entry_price,
+                exit_underlying=exit_price,
+                contracts=contracts,
+                config=active_config,
+                minutes_held=minutes_held,
+                debit_override=debit,
+            )
+            break
+        if not bullish and bar["high"] >= stop_price:
+            exit_price = stop_price
+            exit_reason = "underlying_stop"
+            exit_pnl = _options_pnl(
+                bullish=False,
+                entry_underlying=entry_price,
+                exit_underlying=exit_price,
+                contracts=contracts,
+                config=active_config,
+                minutes_held=minutes_held,
+                debit_override=debit,
+            )
+            break
+
+    if exit_reason == "session_close":
+        exit_pnl = _options_pnl(
+            bullish=bullish,
+            entry_underlying=entry_price,
+            exit_underlying=exit_price,
+            contracts=contracts,
+            config=active_config,
+            minutes_held=minutes_held,
+            debit_override=debit,
+        )
+
+    target_premium = debit * (1 + active_config.profit_target_percent / 100)
+    return _options_trade_result(
+        session_date,
+        "CALL" if bullish else "PUT",
+        setup,
+        contracts,
+        entry_price,
+        stop_price,
+        target_premium,
+        exit_price,
+        exit_reason,
+        exit_pnl,
+        debit,
+        active_config,
+        profit_target_percent=active_config.profit_target_percent,
+    )
+
+
+def _resolve_options_position(
+    equity: float,
+    entry_price: float,
+    config: ORBBacktestConfig,
+) -> tuple[int, float] | None:
     debit = estimate_debit(
         entry_price,
         config.option_structure,
@@ -623,11 +812,30 @@ def _options_contracts(equity: float, entry_price: float, config: ORBBacktestCon
         config.spread_width,
         config.option_dte,
     )
-    max_loss_per_contract = debit * 100
     risk_budget = equity * (config.risk_percent / 100)
+    if risk_budget <= 0:
+        return None
+
+    max_loss_per_contract = debit * 100
+    if max_loss_per_contract > risk_budget:
+        debit = risk_budget / 100
+        max_loss_per_contract = debit * 100
+
     if max_loss_per_contract <= 0:
-        return 0
-    return min(max(int(risk_budget / max_loss_per_contract), 0), config.max_contracts)
+        return None
+
+    contracts = max(int(risk_budget / max_loss_per_contract), 1)
+
+    contracts = min(max(contracts, 0), config.max_contracts)
+    if contracts <= 0:
+        return None
+
+    return contracts, debit
+
+
+def _options_contracts(equity: float, entry_price: float, config: ORBBacktestConfig) -> int:
+    resolved = _resolve_options_position(equity, entry_price, config)
+    return resolved[0] if resolved else 0
 
 
 def _options_pnl(
@@ -638,13 +846,14 @@ def _options_pnl(
     contracts: int,
     config: ORBBacktestConfig,
     minutes_held: int,
+    debit_override: float | None = None,
 ) -> float:
     move = exit_underlying - entry_underlying if bullish else entry_underlying - exit_underlying
     delta = config.target_delta
     if config.option_structure == "debit_spread":
         delta *= 0.65
 
-    debit = estimate_debit(
+    debit = debit_override or estimate_debit(
         entry_underlying,
         config.option_structure,
         config.target_delta,
@@ -803,6 +1012,7 @@ def _options_trade_result(
     pnl: float,
     debit: float,
     config: ORBBacktestConfig,
+    profit_target_percent: float | None = None,
 ) -> dict:
     max_loss = debit * 100 * contracts
     max_gain = (
@@ -826,6 +1036,7 @@ def _options_trade_result(
         "planned_risk": round(max_loss, 2),
         "planned_reward": round(max_gain, 2),
         "pnl": round(pnl, 2),
+        "profit_target_percent": profit_target_percent,
     }
 
 
