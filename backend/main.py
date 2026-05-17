@@ -10,20 +10,27 @@ from backend.app.broker.alpaca_client import (
     get_paper_account,
     submit_paper_bracket_order,
 )
+from backend.app.broker.alpaca_options_client import describe_options_order
+from backend.app.risk.options_risk import (
+    OptionsAccountState,
+    OptionsRiskEngine,
+    OptionsTradeCandidate,
+)
 from backend.app.risk.risk_client import (
     AccountState,
     RiskEngine,
     RiskPlan,
     TradeCandidate,
 )
+from backend.app.strategies.options_mapper import OptionsTradePlan, map_orb_signal_to_options
 from backend.app.strategies.orb_strategy import Candle, ORBStrategy
 from backend.app.websocket.websocket import router as websocket_router
 
 
 app = FastAPI(
     title="SPY Intraday Trading Bot API",
-    description="Risk-first APIs for paper-trading a SPY first-hour ORB workflow.",
-    version="0.2.0",
+    description="Risk-first APIs for SPY first-hour stock and options intraday workflows.",
+    version="0.3.0",
 )
 
 app.add_middleware(
@@ -45,12 +52,13 @@ app.add_middleware(
 app.include_router(websocket_router)
 
 risk_engine = RiskEngine()
+options_risk_engine = OptionsRiskEngine()
 orb_strategy = ORBStrategy(opening_candle_count=5)
 
 
 class RiskPlanRequest(BaseModel):
     capital: float = Field(default=500, gt=0)
-    target: float = Field(default=35000, gt=0)
+    target: float = Field(default=1500, gt=0)
     spy_price: float = Field(default=620, gt=0)
     risk_percent: float = Field(default=1, ge=0.1, le=10)
     daily_loss_percent: float = Field(default=3, ge=0.1, le=20)
@@ -117,6 +125,39 @@ class BacktestRequest(BaseModel):
     max_leverage: float = Field(default=4, ge=1, le=4)
     strategy: str = Field(default="combo_confluence")
     min_win_rate: float = Field(default=0, ge=0, le=100)
+    instrument: str = Field(default="stock", pattern="^(stock|options)$")
+    option_structure: str = Field(default="debit_spread", pattern="^(debit_spread|long_option)$")
+    target_delta: float = Field(default=0.4, ge=0.2, le=0.6)
+    spread_width: float = Field(default=2.0, ge=0.5, le=10)
+    option_dte: int = Field(default=0, ge=0, le=5)
+    premium_slippage_pct: float = Field(default=0.05, ge=0, le=0.25)
+    theta_decay_per_minute: float = Field(default=0.002, ge=0, le=0.02)
+    max_contracts: int = Field(default=2, ge=1, le=10)
+
+
+class OptionsSignalRequest(BaseModel):
+    candles: list[CandleRequest] = Field(min_length=1)
+    equity: float = Field(default=500, gt=0)
+    structure: str = Field(default="debit_spread", pattern="^(debit_spread|long_option)$")
+    target_delta: float = Field(default=0.4, ge=0.2, le=0.6)
+    spread_width: float = Field(default=2.0, ge=0.5, le=10)
+    option_dte: int = Field(default=0, ge=0, le=5)
+    risk_percent: float = Field(default=1, ge=0.1, le=10)
+    reward_multiple: float = Field(default=1.5, gt=0, le=10)
+    max_contracts: int = Field(default=2, ge=1, le=10)
+
+
+class OptionsValidationRequest(BaseModel):
+    equity: float = Field(default=500, gt=0)
+    daily_loss: float = Field(default=0, ge=0)
+    open_positions: int = Field(default=0, ge=0)
+    symbol: str = Field(default="SPY", min_length=1)
+    contracts: int = Field(gt=0)
+    max_loss: float = Field(gt=0)
+    structure: str = Field(default="debit_spread", pattern="^(debit_spread|long_option)$")
+    risk_percent: float = Field(default=1, ge=0.1, le=10)
+    daily_loss_percent: float = Field(default=3, ge=0.1, le=20)
+    max_contracts: int = Field(default=2, ge=1, le=10)
 
 
 @app.get("/")
@@ -125,6 +166,7 @@ async def root():
         "status": "Trading Bot Running",
         "mode": "paper-first",
         "supported_symbol": "SPY",
+        "instruments": ["stock", "options"],
     }
 
 
@@ -140,11 +182,17 @@ async def bot_rules():
         "session": "first hour after US market open",
         "strategy": "opening range breakout",
         "live_trading": "disabled until paper-trading proves positive expectancy",
+        "instruments": {
+            "stock": "Share bracket orders on SPY breakouts.",
+            "options": "0-1 DTE calls/puts or debit spreads mapped from ORB signals.",
+        },
         "risk_rules": [
             "Risk no more than 1% of equity per trade.",
             "Stop trading after 3% daily drawdown.",
-            "Use bracket orders with a hard stop.",
+            "Use bracket orders with a hard stop for stocks.",
+            "For options, size by max premium at risk (debit x 100 x contracts).",
             "Allow one open SPY position at a time.",
+            "Flat options by end of first-hour window.",
             "Reject trades that need forced leverage for the configured account.",
         ],
     }
@@ -176,6 +224,59 @@ async def calculate_spy_plan(plan: RiskPlanRequest):
             start_date=plan.start_date,
             end_date=plan.end_date,
         )
+    )
+
+
+@app.post("/strategy/options/signal")
+async def generate_options_signal(payload: OptionsSignalRequest):
+    candles = [
+        Candle(
+            timestamp=candle.timestamp,
+            open=candle.open,
+            high=candle.high,
+            low=candle.low,
+            close=candle.close,
+            volume=candle.volume,
+        )
+        for candle in payload.candles
+    ]
+    signal = orb_strategy.generate_signal(candles)
+    mapped = map_orb_signal_to_options(
+        signal,
+        payload.equity,
+        structure=payload.structure,
+        target_delta=payload.target_delta,
+        spread_width=payload.spread_width,
+        option_dte=payload.option_dte,
+        risk_percent=payload.risk_percent,
+        reward_multiple=payload.reward_multiple,
+        max_contracts=payload.max_contracts,
+    )
+    response = {"signal": signal, **mapped}
+    if mapped["approved"] and mapped["plan"]:
+        response["order_description"] = describe_options_order(
+            OptionsTradePlan(**mapped["plan"])
+        )
+    return response
+
+
+@app.post("/trade/validate-options")
+async def validate_options_trade(payload: OptionsValidationRequest):
+    return options_risk_engine.validate_trade(
+        account=OptionsAccountState(
+            equity=payload.equity,
+            daily_loss=payload.daily_loss,
+            open_positions=payload.open_positions,
+        ),
+        trade=OptionsTradeCandidate(
+            symbol=payload.symbol,
+            contracts=payload.contracts,
+            max_loss=payload.max_loss,
+            structure=payload.structure,
+        ),
+        risk_percent=payload.risk_percent,
+        daily_loss_percent=payload.daily_loss_percent,
+        max_contracts=payload.max_contracts,
     )
 
 
@@ -281,6 +382,14 @@ async def backtest_orb(payload: BacktestRequest):
                 max_leverage=payload.max_leverage,
                 strategy=payload.strategy,
                 min_win_rate=payload.min_win_rate,
+                instrument=payload.instrument,
+                option_structure=payload.option_structure,
+                target_delta=payload.target_delta,
+                spread_width=payload.spread_width,
+                option_dte=payload.option_dte,
+                premium_slippage_pct=payload.premium_slippage_pct,
+                theta_decay_per_minute=payload.theta_decay_per_minute,
+                max_contracts=payload.max_contracts,
             )
         )
     except BrokerConfigurationError as exc:

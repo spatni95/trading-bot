@@ -5,9 +5,9 @@ from datetime import date, timedelta
 @dataclass(frozen=True)
 class RiskPlan:
     capital: float = 500
-    target: float = 35000
+    target: float = 1500
     spy_price: float = 620
-    risk_percent: float = 15
+    risk_percent: float = 1
     daily_loss_percent: float = 3
     stop_distance: float = 0.45
     reward_multiple: float = 1.5
